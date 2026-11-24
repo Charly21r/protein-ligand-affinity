@@ -245,3 +245,95 @@ def single_feature_baseline(
         })
     frame = pd.DataFrame(rows)
     return frame.sort_values("pearson_r", ascending=False).reset_index(drop=True)
+
+
+def family_probe(
+    z,
+    family_ids,
+    classifier: str = "logistic",
+    n_splits: int = 5,
+    seed: int = 0,
+) -> dict[str, float]:
+    """How much protein-family information can a *fresh* classifier read off ``z``?
+
+    This is the test the adversary's training-time ``disc_acc`` cannot be. That
+    number only says the encoder fooled the discriminator it was trained against.
+    Here a new classifier, which the encoder never saw, is trained on frozen
+    embeddings. If it still decodes family, the information was hidden from one
+    adversary, not removed.
+
+    :param z: ``(n, d)`` frozen embeddings, labelled complexes only (no ``MASK``).
+    :param family_ids: ``(n,)`` integer family labels.
+    :param classifier: ``"logistic"`` (is family *linearly* decodable?) or
+        ``"mlp"`` (one hidden layer: is it decodable at all, within reason?).
+        "Removed" and "no longer linearly decodable" are different claims, so
+        report both.
+    :returns: accuracy and balanced accuracy (mean and sd over folds), the same
+        two scores for an identical pipeline trained on *shuffled* labels (the
+        empirical null), and the two analytic floors.
+
+    Balanced accuracy is the headline metric. Plain accuracy has a floor of the
+    majority-class rate (21.65% for top-20 families), so "30% accuracy" is
+    hard to read. Balanced accuracy has a floor of 1/K whatever the class
+    sizes, and a constant guess cannot score above it.
+
+    Stratified K-fold, with the scaler fitted inside each fold so no statistics
+    leak from the held-out complexes. Caveat for the report: labels exist only
+    for training complexes, which the encoder was trained on. This measures what
+    the encoder *represents*, not how it generalises.
+    """
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.metrics import accuracy_score, balanced_accuracy_score
+    from sklearn.model_selection import StratifiedKFold
+    from sklearn.neural_network import MLPClassifier
+    from sklearn.pipeline import make_pipeline
+    from sklearn.preprocessing import StandardScaler
+
+    z = np.asarray(z, dtype=np.float64)
+    y = np.asarray(family_ids, dtype=int)
+    if len(z) != len(y):
+        raise ValueError(f"z has {len(z)} rows but family_ids has {len(y)}")
+    if (y < 0).any():
+        raise ValueError("family_ids contains MASK (-1); drop unlabelled complexes first")
+
+    def make():
+        if classifier == "logistic":
+            head = LogisticRegression(max_iter=5000, C=1.0)
+        elif classifier == "mlp":
+            head = MLPClassifier(
+                hidden_layer_sizes=(128,), alpha=1e-3, max_iter=1000,
+                early_stopping=True, n_iter_no_change=20, random_state=seed,
+            )
+        else:
+            raise ValueError(f"unknown classifier {classifier!r}")
+        return make_pipeline(StandardScaler(), head)
+
+    rng = np.random.default_rng(seed)
+    folds = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)
+    scores = {"acc": [], "bal_acc": [], "null_acc": [], "null_bal_acc": []}
+    for train_idx, test_idx in folds.split(z, y):
+        fitted = make().fit(z[train_idx], y[train_idx])
+        pred = fitted.predict(z[test_idx])
+        scores["acc"].append(accuracy_score(y[test_idx], pred))
+        scores["bal_acc"].append(balanced_accuracy_score(y[test_idx], pred))
+
+        # Same pipeline, labels permuted within the training fold only. Whatever
+        # this scores is what the classifier gets from z with no family signal,
+        # which can sit a little above the analytic floor.
+        null = make().fit(z[train_idx], rng.permutation(y[train_idx]))
+        null_pred = null.predict(z[test_idx])
+        scores["null_acc"].append(accuracy_score(y[test_idx], null_pred))
+        scores["null_bal_acc"].append(balanced_accuracy_score(y[test_idx], null_pred))
+
+    counts = np.bincount(y)
+    result = {
+        "classifier": classifier,
+        "n": int(len(y)),
+        "n_families": int((counts > 0).sum()),
+        "majority_floor": float(counts.max() / counts.sum()),
+        "balanced_floor": float(1.0 / (counts > 0).sum()),
+    }
+    for name, values in scores.items():
+        result[name] = float(np.mean(values))
+        result[f"{name}_sd"] = float(np.std(values, ddof=1))
+    return result
