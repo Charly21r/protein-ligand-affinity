@@ -760,3 +760,682 @@ are not trustworthy and should not appear in the report as benchmarks.
   this is Phase 3.
 
 
+## 2026-10-22  — Measuring Nondeterminsim of training
+
+**Run** the seed 0 twice to measure nondeterminsim.
+
+**Setup.** Seed 0, two runs, identical config (120-epoch budget, early-stop
+patience 30), same machine, GPU at full clocks, both uninterrupted - no resume,
+so the RNG-state bug fixed in previous commits cannot be involved. Any difference
+between A and B is GPU nondeterminism in the backward pass.
+
+**Headline numbers.**
+
+| | best epoch | stopped | val r | test r | test RMSE | test R² | mean error |
+|---|---|---|---|---|---|---|---|
+| Run A | 34 | 64 | 0.583 | 0.527 | 1.563 | 0.139 | **-0.52** |
+| Run B | 48 | 78 | 0.606 | 0.546 | 1.641 | 0.051 | **+0.59** |
+
+Test r gap 0.019. Paired bootstrap on the 490 test complexes (5000 resamples):
+r(A) - r(B) = -0.019 [-0.061, +0.024]. The gap between two runs of the *same
+seed* is inside test-set sampling noise.
+
+**How big the noise is.** One pair gives a difference, not an sd: the
+difference of two runs has sd sqrt(2)·σ, so σ_noise ≈ 0.019 / sqrt(2) ≈
+**0.013**. With 1 degree of freedom the 95% CI on σ is [0.006, 0.43] - useless
+as a value, informative only as an order of magnitude. Adding the committed
+120-epoch seed 0 run (test r 0.532) as a third replicate gives sd 0.010
+(ddof=1), CI [0.005, 0.061] - but that run predates the RNG fix and may not be
+a clean replicate, so I treat it as corroboration, not data.
+
+The 3-seed sd is 0.020. **Run-to-run noise is the same order of magnitude as
+seed-to-seed spread, and with this many runs the two cannot be separated.**
+That is fine: the seed is arbitrary, so the 3-seed sd I already report *is*
+the "how much does r move if I retrain" number, nondeterminism included. It
+just should not be described as seed variance.
+
+**Same seed, different model.** The summary metrics hide how far apart these
+two runs are:
+
+- Correlation between A's and B's predictions: Pearson 0.785, Spearman 0.778.
+  Between *different* seeds in the committed run: 0.75-0.83. A second run of
+  seed 0 disagrees with the first as much as seed 1 does.
+- Mean |A - B| = **1.20 pK**, on 53% of complexes they differ by more than 1 pK,
+  maximum 4.0. That is as large as the models' own error (MAE 1.25 / 1.31).
+
+So fixing the seed does not pin the model. Two runs reach different functions
+of similar quality, which is also why averaging them helps: the A+B mean scores
+r = 0.569, RMSE 1.428 - better than either alone, the same ensembling effect
+I saw at 60 epochs.
+
+**Why RMSE moves against r.** r is invariant to `a + b·pred`; RMSE and R² are
+not (and R² = 1 - MSE/Var(y) on a fixed test set, so it carries no information
+beyond RMSE). The runs differ mostly in offset and scale:
+
+- **Offset:** A under-predicts by 0.52 pK on average, B over-predicts by 0.59.
+  A 1.1 pK swing in intercept between identical runs. Removing each run's bias
+  takes RMSE to 1.475 / 1.531.
+- **Scale:** prediction sd 1.24 (A) and 1.52 (B) against 1.69 for y; both
+  compress, A more.
+
+B has the better r *and* the worse RMSE because it ranks complexes slightly
+better while sitting 0.6 pK too high. The intercept is the least stable thing
+the model learns - plausibly because targets are not centred, so the final
+bias has to travel to ~6.3 under noisy gradients and early stopping freezes it
+wherever it is.
+
+**Checkpoint selection adds noise of its own.** Same budget, but A peaked at 34
+and early-stopped at 64; B peaked at 48 and stopped at 78. Neither got near 120.
+Mean val r over the last 10 epochs was 0.549 (A) vs 0.566 (B), sd 0.010 / 0.006,
+so picking the argmax of a noisy validation curve is part of the run-to-run
+spread, not separate from it.
+
+**What this does to the claims from 2026-10-21.** The paired bootstrap CIs
+resample test complexes with the model held fixed. They do not include training
+variance. So each gap has to be checked against σ_train ≈ 0.01-0.02 as well:
+
+| claim | gap | gap / σ_train | survives retraining? |
+|---|---|---|---|
+| GVP < `n_residues`, novel ligands | -0.126 | ~6-12x | **yes** |
+| GVP < pocket+size, novel ligands | -0.149 | ~7-15x | **yes** |
+| GVP vs ligand-only, overall | +0.034 | ~2-3x | already not significant; stays "indistinguishable" |
+
+The headline holds. Retraining cannot plausibly close a 0.13-0.15 gap when it
+moves r by 0.01-0.02. The Volkov replication was already reported as a tie, and
+a tie is the right word.
+
+**Concluded.**
+
+- **Training is nondeterministic at the level of the function, not the metric.**
+  Same seed, uninterrupted: predictions correlate 0.78 and differ by 1.2 pK on
+  average, no better than a different seed.
+- **In r the noise is small: σ ≈ 0.01-0.02**, same order as the 3-seed sd. Report
+  r to **two decimals**; the third is noise.
+- **RMSE and R² are not stable across retraining** - a 1.1 pK intercept swing
+  between identical runs. This strengthens the decision to lead with r. Any
+  RMSE comparison needs a per-run bias caveat; the Jing RMSE "tie" is even
+  weaker than I said.
+- **The 3-seed sd is the right uncertainty to report**, labelled as total
+  training variance (seed + nondeterminism), not seed variance.
+- **Both headline claims against `n_residues` and pocket+size survive.**
+
+
+**TODO.**
+
+- Give `train_gvp.py` an output-table path so side experiments cannot overwrite
+  canonical results.
+- Optional, later: centre the targets (predict y - mean_train) and see whether
+  the run-to-run intercept swing shrinks.
+- adversarials
+
+---
+
+## 2026-10-29 — Family labels for the adversarial component
+
+**Decision first: adversarial before negatives.** Phase 3 (negatives) is the
+better science, but it is also the long pole, and I am out of time. Switching
+order: build the adversarial component now, write the report around it, and
+do negatives afterwards if time allows. If it does not, the report says so
+plainly and they become future work.
+
+**Tried.** protein family labels for the discriminator.
+Sequences out of `atoms_protein`, MMseqs2 clustering at 30% identity, top-K
+labels with the tail masked. Two new scripts, `scripts/make_families.py` and
+`scripts/make_family_labels.py`.
+
+**The dataset has no sequences.** There is a `seq` field in every atom3d LBA
+item and it is empty - `[]` in all 51 training items I sampled. So the
+sequences have to be rebuilt from `atoms_protein`, which is one row per *atom*.
+Neither previous model needed this: GVP builds a graph from 3D coordinates and
+pocket-only counts residue types, and both are order-free. Sequence identity is
+an *alignment*, so for the first time in this project the order along the chain
+matters.
+
+**Chain rule, decided off `1ugx`.** The first training complex turned out to be
+the awkward case, which was lucky. It has nine chains: A/C/E/G are the same
+133-residue chain deposited four times, B/D/F/H are the same 15-residue peptide
+four times, and `.` is a pseudo-chain holding 480 waters. The pocket spans A
+and B. Three things follow. Concatenating all chains would hand MMseqs2 the
+same sequence repeated four times. A 15-residue peptide is not a protein
+family. And waters are not residues. **Rule: among the chains that contact the
+ligand, take the longest one, requiring at least 30 residues.** One sequence per
+complex, which is what the clustering step wants. Residue codes come from
+Biopython's *extended* PDB table so that modified residues (`MSE`,
+selenomethionine) map to their parent amino acid instead of being silently
+dropped; anything still unknown - water, ions, sugars - is skipped.
+
+Result: 3507 / 466 / 490 sequences for train / val / test, no complex lost.
+Median length 250, range 30-1287. Spot-checked `1qbr` and got
+`PQVTLWQRPLVTIKIGGQLKEALLDTGADD...`, which is HIV-1 protease at the right
+length, so the extraction is doing what it should.
+
+**Clustering at 30%, to match the split.** The data is
+`split-by-sequence-identity-30`, so the family definition should use the same
+threshold the split used; any other number and "family" would mean something
+different from "the thing the split separates". MMseqs2 19.ab57c,
+`easy-cluster --min-seq-id 0.3 -c 0.8`. Installed into its own conda prefix
+(`.tools/mmseqs`) rather than into `.venv`, because conda resolving into that
+env could lift the `pandas<3.0` pin, and that pin is load-bearing for the atom3d
+LMDB reader.
+
+**796 clusters from 3507 complexes, and the distribution is as skewed as the
+benchmark critique predicted.** Top cluster sizes 336, 310, 298, 129, 103, 46,
+34, ... and then a long tail: **402 of the 796 clusters are singletons**, 50.5%.
+Three families account for 27% of the training set. This is the same
+concentration that makes the family shortcut available in the first place, now
+measured directly, and it is worth a line in the report independently of
+whether the adversarial component works.
+
+**The chance level is the majority-class rate, not 1/K.** Over all 796
+clusters a discriminator that always guesses the largest family scores
+**9.58%**, not 1/796 = 0.1%. Every discriminator accuracy I log has to be read
+against that number, otherwise "6% accuracy" looks like success when it is
+actually *worse than a constant predictor*.
+
+**Rare families are masked, not merged.** The obvious move is a top-K + "other"
+class, and it is wrong here: at K=20 the tail is 55.7% of the training set, so
+"other" would become the majority class and the discriminator could score well
+without learning anything about families. Instead, complexes outside the top K
+get `family_id = -1`; they still train the affinity head but are excluded from
+the adversarial loss via `ignore_index=-1`. **K=20**, giving 1552 labelled
+complexes (44.3%) in 20 classes, class sizes 336 down to 17, and a
+**majority baseline of 21.65%** over the labelled subset. That 21.65% is the
+number to beat and the number to plot against.
+
+**Caveat to carry into the analysis.** Discriminator accuracy *during* training
+is weak evidence that family information is gone, because the encoder only has
+to fool the particular discriminator it is training against, which is itself a
+moving target. The real test is post-hoc: freeze the encoder, extract the
+embeddings, train a *fresh* classifier on them, and see whether it beats
+21.65%. Only that answers whether the information was removed rather than
+temporarily hidden. `src/lba/eval/probes.py` is the right home for it.
+
+**Open question, not yet checked.** Test proteins are by construction <30%
+identical to every training protein, and the clusters are defined at 30%, so
+test complexes should not join any training cluster. If that holds, family
+labels exist only for training data and the discriminator is a train-time
+device with no test-time counterpart - which is fine for the method, but it
+means the per-family error breakdown in Phase 5 needs a different grouping for
+the test set. Verify with `mmseqs search` before relying on it.
+
+**TODO.**
+
+- Gradient reversal layer + discriminator head.
+- Combined loss with a lambda ramp from 0; log discriminator accuracy per epoch
+  next to the 21.65% baseline.
+- Sweep lambda over 3-4 values.
+- Post-hoc probe on the frozen encoder.
+- Confirm no test complex falls into a training cluster.
+
+
+## 2026-10-31 — Gradient reversal layer and discriminator head
+
+**Tried.** the pieces the adversarial loss needs, written but
+not yet wired into training. Three changes: `src/lba/models/adversarial.py`, `src/lba/data/families.py`, and a `return_z` flag on `GVPAffinityModel.forward`.
+
+**Gradient reversal as an `autograd.Function`.** Forward is the identity,
+backward multiplies the incoming gradient by -λ. Two details matter:
+
+- Forward returns `x.view_as(x)`, not `x`. Returning the input tensor itself
+  can let autograd treat the op as a no-op and skip the custom backward; a view
+  makes it a new node in the graph, so `backward` is guaranteed to run.
+- `backward` returns `(grad_output * -λ, None)`, one entry per forward input.
+  λ is a plain float and gets no gradient.
+
+The effect: the discriminator's own weights are trained normally to *predict*
+family, while everything upstream of the reversal (the GVP encoder) receives
+the opposite gradient and is pushed to make family *unpredictable*. One
+backward pass does both, with no alternating optimiser steps.
+
+**`FamilyDiscriminator`.** A two-layer MLP, `in_dim -> 128 -> n_families`,
+ReLU and dropout 0.1. The reversal is applied inside `forward(z, λ)`, so the
+training loop only has to pass the current λ and cannot forget to reverse. Kept
+deliberately small: a discriminator much stronger than the affinity head would
+dominate the encoder's gradient.
+
+**Exposing the embedding.** `GVPAffinityModel.forward(batch, return_z=True)`
+now returns `(prediction, pooled)`.
+
+
+---
+
+## 2026-11-09 — Adversary wired into training, and a selection rule fixed before results
+
+**Built.** The pieces from 2026-10-31 are now connected. Two files changed:
+`src/lba/models/gvp.py` and `scripts/train_gvp.py`.
+
+**`gvp.py`: exposing the embedding.** `GVPAffinityModel.forward(batch,
+return_z=False)` now optionally returns `(pred, pooled)`, where `pooled` is the
+mean-pooled graph embedding (plus the ligand-only pool when that is enabled)
+that feeds the regression head. A new `embedding_dim` property reads its width
+off `head[0].in_features`, so the discriminator is sized from the model and
+cannot drift out of sync with it. Default behaviour is unchanged: without
+`return_z` the model returns the prediction alone, and the baseline's forward
+pass is the same as before.
+
+**`train_gvp.py`: the adversarial loop.**
+
+- **One flag decides the run.** `--adv-lambda` is the maximum reversal
+  strength; 0 (the default) is the baseline and does not build the
+  discriminator at all. That matters for reproducibility: the discriminator is
+  constructed *after* the GVP, so for a given seed both arms start from the same
+  GVP weights, and at λ = 0 no extra RNG draws happen, so the baseline stays
+  identical to what it was. Also new: `--adv-gamma` (ramp steepness, default
+  10), `--adv-hidden` (discriminator width, 128), `--family-labels` (the CSV
+  from 2026-10-29). The discriminator's dropout is tied to `--dropout` (0.1).
+- **λ ramp.** `lambda_schedule` is the Ganin ramp,
+  λ(p) = λ_max · (2 / (1 + e^(-γp)) - 1) with p = epoch / E. It is exactly 0 at
+  epoch 0 and approaches λ_max by the end. It is updated per *epoch*, not per
+  step as in Ganin & Lempitsky; with 220 steps per epoch the difference is
+  cosmetic, but it is a deviation and goes in Methodology.
+- **Loss.** `loss = mse + ce`. They are *added*, not subtracted: the sign flip
+  lives only inside the gradient reversal layer, so the discriminator gets the
+  plain CE gradient and the encoder gets it times -λ. Writing `mse - ce` as well
+  would reverse twice and make the encoder *help* the discriminator. CE uses
+  `ignore_index=MASK`, so complexes outside the top-20 families still train the
+  affinity head. A batch with no labelled complex at all contributes a zero CE
+  instead of a mean over nothing (0/0 = NaN), which would otherwise trip the
+  non-finite-loss abort.
+- **Separate gradient clipping** for the encoder and the discriminator. One
+  joint norm would let a large discriminator gradient shrink the encoder's
+  update, or the other way round.
+- **Logging.** Every epoch's history now records `train_mse`, `train_ce`,
+  `disc_acc` and `lambda` next to the val scores, and the run prints the
+  majority-family accuracy at startup so `disc_acc` is always read against the
+  floor (21.65%), not against 0.
+- **Runs cannot collide.** Everything is keyed on a run name, `gvp` for the
+  baseline and `gvp_adv<λ>` otherwise: checkpoint directory
+  (`results/checkpoints/<run name>`), metrics CSV, predictions CSV and the
+  prediction column names. Resume refuses to load a checkpoint saved with a
+  different `--adv-lambda`, since a baseline resumed as an adversarial run would
+  be a hybrid that is neither. Checkpoints from before this key existed are
+  treated as baselines. This also closes the 2026-10-22 TODO about side
+  experiments overwriting canonical tables.
+- **Selection window**, implementing the rule below: `first_selectable_epoch`
+  computes the first epoch where the ramp is ≥ `--select-min-frac` (default
+  0.9) of λ_max. Before it, no epoch can become `best.pt` and nothing can
+  trigger early stopping, because patience is counted from
+  `max(best_epoch, select_from)`. The window depends only on the ramp's shape,
+  not on λ_max, so the baseline gets the same window. Overfit mode sets it to 0.
+
+**Not done yet:** no adversarial run has been launched, the λ sweep values are
+not chosen, and the post-hoc family probe on the frozen encoder does not exist.
+
+### Model-selection rule for the adversarial runs (fixed before results)
+
+**Written before looking at any adversarial test or val numbers.** The point
+of writing it now is that it cannot be tuned to the outcome afterwards.
+
+**The problem.** `best.pt` is the epoch with the highest val Pearson r over the
+whole run. With the Ganin ramp, λ is ~0 for the first epochs, so an adversarial
+run can select an epoch where the adversary was barely on, and the test number
+would then describe something close to the baseline, labelled "adversarial".
+(Epoch 0 is always the first epoch marked `*`, since `best_r` starts at -inf;
+that alone is harmless. The risk is that the *final* `best_epoch` stays in the
+low-λ region.) Early stopping makes it worse: patience is counted from
+`best_epoch`, so an early best can stop the run before λ has ramped up at all.
+
+**Rule.**
+
+1. **Eligible epochs:** only epochs with λ(epoch) ≥ 0.9·λ_max. With γ = 10 that
+   is p = epoch/E ≥ 0.294; for E = 120, **epochs 36-119** (λ = 0.905·λ_max at
+   36).
+2. **Selection:** among eligible epochs, the highest **val Pearson r**, same
+   metric as the baseline. Nothing on test, nothing on discriminator accuracy.
+3. **Early stopping:** the patience counter starts at the first eligible epoch;
+   nothing before it can trigger a stop. Patience 30 as in the E = 120 baseline.
+4. **Same rule for the baseline.** The comparison is only fair if both arms
+   choose from the same epoch window. Checked against the existing
+   `gvp_e120_p30` histories: the baseline best epochs are 55, 44 and 37, all
+   ≥ 36, so the window does not change the baseline's selected checkpoints and
+   no rerun is needed.
+5. **λ sweep:** every λ_max value is reported (mean ± sd over 3 seeds, val and
+   test). No λ_max is picked as "the" adversarial result on test. If one value
+   has to be named in the text, it is chosen on **val** r, and the post-hoc
+   family probe is reported for that value and for the largest λ_max.
+6. **The probe runs on the selected checkpoint**, not on `last.pt`, so the
+   "family information removed?" answer is about the same model as the r.
+
+---
+
+## 2026-11-12 — Getting the λ sweep onto Colab
+
+**Goal.** Launch the adversarial λ sweep on Colab. Three λ_max values × 3 seeds
+at the baseline budget (`--epochs 120 --early-stop 30`, γ = 10, batch 16) is
+about 3× the baseline's wall-clock per λ, which this laptop can't do in time
+(see the 2026-10-21 hardware episode).
+
+**Three things would have broken the run.**
+
+1. **The family labels were not on GitHub.** `data/splits/` was gitignored, so
+   the Colab clone had no `train_families.csv`, and every `--adv-lambda > 0` run
+   would have died at label loading. Rebuilding it on Colab is not an option,
+   because it needs MMseqs2. Changed `.gitignore` to `data/splits/*` plus
+   `!data/splits/train_families.csv`: the labels (3507 rows, derived data) are
+   now tracked, while the FASTAs and cluster TSV stay ignored.
+2. **A crash on any label path outside the repo.** The startup print in
+   `train_gvp.py` called `label_path.relative_to(PROJECT_ROOT)`, which raises
+   `ValueError` for a path like `/content/drive/...`. So the obvious workaround
+   for (1), uploading the CSV to Drive, would also have failed. It now prints
+   the path as given.
+3. **`analyze_gvp.py` only knew the baseline.** It hardcoded `gvp_seed*` /
+   `gvp_complex`, but adversarial runs write `gvp_adv<λ>_seed*`. Added
+   `--run-name` (default `gvp`). For an adversarial run it reads
+   `gvp_adv<λ>_predictions_id30.csv` and writes `analysis_gvp_adv<λ>_*.csv`, so
+   the baseline's `analysis_gvp_*.csv` are never overwritten.
+
+**One new comparison: adversarial vs baseline GVP.** That is the comparison the
+adversary exists for, and the analysis did not have it. With `--run-name` set,
+the committed `gvp_complex` (baseline seed-mean) is added as a reference for the
+**ensemble comparison only**. It is left out of the per-seed loop, because one
+adversarial network against a three-network baseline average is the same
+asymmetry that produced the fake win at 60 epochs (2026-10-20).
+
+**Checked.**
+
+- Default `--run-name gvp` reproduces the 2026-10-21 per-seed table exactly
+  (+0.016 / +0.002 / −0.023 vs ligand-only, etc.).
+- As a fake adversarial run, I renamed a copy of the baseline predictions to
+  `gvp_adv0.3`. All deltas against the blinded baselines matched the baseline's,
+  and delta vs `gvp_complex` was exactly 0. Test files deleted afterwards.
+
+**Colab notebook rewritten for the sweep** (`notebooks/train_gvp_colab.ipynb`).
+
+- One `train_gvp.py` call per λ_max, each with its own Drive directory
+  `runs/adv_sweep_e120_p30/gvp_adv<λ>/`. The baseline is **not** retrained; its
+  committed predictions are the reference.
+- Each λ's two CSVs are copied to Drive as soon as that λ finishes, so a session
+  dying on λ = 1.0 loses nothing from λ = 0.1. Re-running is safe: `--resume`
+  skips finished seeds and re-scores their `best.pt`.
+- The code-check cell asserts that the label CSV (3507 rows), the adversary
+  code, the selection window, the label-path fix and `--run-name` are all in
+  the cloned commit, so a stale push fails before any GPU time is spent.
+- Sanity gates: equivariance, the baseline overfit (must PASS), and a second
+  overfit run with `--adv-lambda 1.0`. That last one is a smoke test of the
+  adversarial code path only. Its PASS/FAIL is not a gate, because the
+  adversary is working against memorisation on purpose.
+- Per-λ summary: best epoch (restricted to λ ≥ 0.9·λ_max), λ and discriminator
+  accuracy at that epoch, val/test r (mean ± sd, ddof=1), and curves of val r,
+  `disc_acc` (with the 21.65% floor) and train MSE, with epoch 36 marked. The
+  "best" λ is named on **val** r only, per rule 5 of 2026-11-09.
+
+**λ values are provisional.** The notebook uses `LAMBDAS = [0.1, 0.3, 1.0]`, a
+log-spaced bracket around λ = 1, which was never a principled choice. If the
+results are flat across all three, or the discriminator is already at the floor
+for 0.1, the grid needs revisiting before anything is concluded from it.
+
+**Note on the overfit test.** The selection window is no longer zeroed in
+overfit mode (the `select_min_frac = 0.0` line was removed), so the 2026-11-09
+statement "Overfit mode sets it to 0" is out of date. With 800 steps the window
+starts at step 235, well before the ~600 steps needed to converge, so the test
+is unaffected.
+
+**TODO.**
+
+- Run the sweep, fill in the per-λ table here.
+- Post-hoc probe on the frozen encoder (`best.pt` stays on Drive for this), for
+  the val-best λ and for the largest λ.
+- Confirm no test complex falls into a training cluster (`mmseqs search`).
+
+### Post-hoc family probe: protocol and pass threshold (fixed before results)
+
+**Written before any adversarial run finished**, for the same reason as the
+model-selection rule: so it cannot be tuned to the outcome.
+
+**What the probe is.** Freeze a selected checkpoint (`best.pt`, the same model
+the reported r comes from), extract the pooled embedding `z` for every labelled
+training complex, and cross-validate a *fresh* classifier on it. Training-time
+`disc_acc` cannot answer this: the encoder only has to fool the one
+discriminator it trains against, and that discriminator is a moving target.
+
+**Protocol.**
+
+1. **Data.** The 1552 training complexes in the top-20 families. Masked
+   complexes are excluded, since they have no label to predict.
+2. **Classifiers.** Logistic regression (is family *linearly* decodable?) and a
+   one-hidden-layer MLP (is it decodable at all, within reason?). Both are
+   reported. "Removed" and "no longer linearly decodable" are different claims
+   and the report must not conflate them.
+3. **Splits.** Stratified 5-fold, scaler fitted inside each fold.
+4. **Metric: balanced accuracy.** Plain accuracy has a floor of the
+   majority-class rate (21.65%), which makes it unreadable at a glance;
+   balanced accuracy has a floor of 1/20 = 5% whatever the class sizes, and a
+   constant guess cannot beat it. Plain accuracy is reported alongside.
+5. **Empirical null.** The identical pipeline on labels permuted within the
+   training fold, which gives what the classifier extracts from `z` with no
+   family signal present. This is the floor to read against, not the analytic 5%.
+
+**The reference is the baseline encoder, not chance.** A GVP trained with no
+adversary will decode family well above the null, because pocket geometry *is*
+largely determined by the family. The adversary's job is to lower that number.
+
+**Pass threshold.** The adversary counts as having removed family information
+only if **both** hold, for a given λ:
+
+- **Probe drops at least halfway from the baseline encoder to the empirical
+  null**, on balanced accuracy, for both classifiers. (With baseline B and null
+  N, that means the adversarial probe scores ≤ N + 0.5·(B − N).)
+- **Test r does not degrade beyond training noise**, i.e. it stays within
+  2σ ≈ 0.04 of the baseline's 0.515 (σ ≈ 0.02 per 2026-10-22).
+
+Anything else is a partial result and gets reported as one. In particular: a
+probe drop *with* an r collapse is not success, it is an encoder that lost
+information about everything, and the honest reading is that family and affinity
+signal were not separable here. That is a perfectly reportable finding, and
+given the benchmark critique it is arguably the expected one.
+
+**Known limitation, to state in the report.** Family labels exist only for
+training complexes (the 30% split means no test protein joins a training
+cluster, pending the `mmseqs search` check). The encoder was trained on every
+complex the probe uses. So the probe measures what the encoder *represents*
+about proteins it has seen, not how that generalises. There is no test-set
+counterpart available, and this is a property of the split, not a fixable
+oversight.
+
+---
+
+## 2026-11-24 — The probe, and the baseline reference it establishes
+
+**Built.** `family_probe` in `src/lba/eval/probes.py` and
+`scripts/probe_families.py`, implementing the protocol fixed above. The script
+takes a checkpoint directory and a tag, extracts `z` for all 3507 training
+complexes, keeps the 1552 labelled ones, and cross-validates a fresh classifier.
+Results accumulate into `results/tables/family_probe_id30.csv` keyed on the tag,
+so the baseline does not have to be re-probed for every λ.
+
+Two implementation notes worth keeping. `model.eval()` is load-bearing beyond
+the usual reason: with dropout active the embedding of a complex is a random
+variable and the probe would partly be measuring that noise. And the embeddings
+are joined to labels on `pdb_id`, not positionally, even though the loader does
+not shuffle - the same discipline as the paired bootstraps.
+
+**The baseline encoder decodes family almost perfectly.** Three seeds of
+`gvp_e120_p30`, stratified 5-fold, balanced accuracy (floor 1/20 = 0.050):
+
+| Encoder | Classifier | Balanced acc | sd | Empirical null | Plain acc |
+|---|---|---:|---:|---:|---:|
+| baseline (3 seeds) | logistic | **0.842** | 0.012 | 0.050 | 0.915 |
+| baseline (3 seeds) | mlp | 0.765 | 0.031 | 0.049 | 0.880 |
+| size control | logistic | 0.138 | — | 0.052 | 0.546 |
+| size control | mlp | 0.133 | — | 0.056 | 0.532 |
+
+A linear probe on the 200-dimensional pooled embedding recovers which of 20
+protein families a complex belongs to with **84% balanced accuracy**, against a
+5% floor and a 5% shuffled-label null. The GVP encoder is, among other things,
+an excellent protein-family classifier - and nothing ever asked it to be one.
+That is the family shortcut, measured directly in the representation rather
+than inferred from the score.
+
+**The size control rules out the obvious confound.** Pocket size has contaminated
+every other analysis in this project (r = 0.695 with ligand size, worth
+delta r = +0.121 to the pocket baseline), so the first question about 0.842 is
+whether the probe is just reading graph size. It is not: `n_nodes` and
+`n_edges` together give **0.138**, barely above the null. The encoder's family
+information is about chemistry and geometry, not magnitude. This is the control
+that makes the 0.842 mean something.
+
+**Pass threshold, now numeric.** With baseline B and null N, the rule fixed
+above (probe must fall at least halfway from B to N) gives the targets the
+adversarial runs have to clear:
+
+| Classifier | Baseline | Null | Target (≤) |
+|---|---:|---:|---:|
+| logistic | 0.842 | 0.050 | **0.446** |
+| mlp | 0.765 | 0.049 | **0.407** |
+
+Plus the second criterion unchanged: test r within 2σ ≈ 0.04 of 0.515. The
+script evaluates the first one itself and prints the percentage of the gap
+closed, so the verdict is not a judgement call made after seeing the number.
+
+**The linear probe beats the MLP, and that is not a finding about information.**
+0.842 against 0.765, consistently across all three seeds. The natural misreading
+is that family is "only linearly" decodable, which makes no sense - a one-hidden-layer
+MLP can represent any linear map. The cause is optimisation: 1552 examples over
+20 classes with `early_stopping=True` holds out 10% of each training fold for its
+own stopping criterion, so the MLP trains on less data and stops early. **Read
+the two as two measurements of the same quantity with different estimators, and
+quote the logistic number as the headline.** If an adversarial encoder ever shows
+the MLP *above* the logistic probe, that would mean the adversary made family
+nonlinearly encoded rather than removed, which would be a real finding - and the
+only configuration where the MLP column earns its place.
+
+**What this does to the expected outcome.** 0.842 is high enough that the
+adversary has a long way to fall, which is good for the experiment: there is
+plenty of room to measure a partial effect. But the pocket geometry *is* the
+family to a large extent, and the affinity head needs the pocket. So the
+interesting case is not "did the probe drop" but **whether it can drop without r
+collapsing**. Both outcomes are reportable and the threshold above distinguishes
+them in advance.
+
+**TODO.**
+
+- Probe each λ as the sweep lands: `--checkpoint-dir <dir> --tag adv<λ>`.
+  Checkpoints are on Drive; they need downloading, or the probe needs running in
+  the Colab notebook.
+- The `mmseqs search` check (no test complex in a training cluster) is still open
+  and is what makes the train-only limitation a property of the split.
+
+
+## 2026-11-25 — The λ sweep landed: a partial result at λ = 1 only
+
+**Ran.** `adv_sweep_e120_p30`, the three λ_max values × 3 seeds, on Colab.
+Tesla T4, torch 2.7.1+cu126, python 3.13.16, 09:49–14:15 (4 h 26 m wall clock
+for all nine runs). Commit c4407a2. All nine finished; no run hit the 120-epoch
+ceiling and every selected epoch is inside the eligibility window (earliest 37,
+against the window start of 36), so the selection rule of 2026-11-09 did what it
+was supposed to and never had to be relaxed.
+
+**Colab episode worth recording.** Two days of L4 allocation failures, then the
+T4 I switched to came with torch 2.14.1+cu130, for which PyG publishes no
+`torch-scatter`/`torch-cluster` wheels; pip fell back to a source build and
+failed. The notebook's own fallback cell (pin torch 2.7.1+cu126, restart, rerun
+from section 1) fixed it. **The `%%capture` on the install cell hid the real
+error** and made this look like a missing-module bug in section 3. Worth
+removing, or adding an import check at the end of the install cell so a broken
+install fails where it happens.
+
+### Per-λ results
+
+| λ_max | best epoch (seeds) | disc_acc at best | val r | test r | test RMSE |
+|---|---|---:|---|---|---:|
+| 0.1 | 42, 37, 38 | 0.330 | 0.586 ± 0.034 | 0.547 ± 0.019 | 1.611 |
+| 0.3 | 40, 44, 41 | 0.291 | **0.593** ± 0.022 | 0.545 ± 0.045 | 1.546 |
+| 1.0 | 71, 45, 39 | 0.268 | 0.584 ± 0.020 | 0.542 ± 0.029 | 1.549 |
+| baseline | 55, 44, 37 | — | 0.604 | 0.515 ± 0.020 | 1.592 |
+
+sd is ddof=1 over three seeds. Discriminator accuracy is at the selected epoch,
+against the 21.65% majority floor. **Val-best λ is 0.3**, named on val r only
+per rule 5.
+
+### The probe: a partial result, and only at λ = 1
+
+Balanced accuracy on the frozen encoder, 1552 labelled training complexes,
+stratified 5-fold, three seeds:
+
+| Encoder | logistic | mlp | gap to null closed (log / mlp) | verdict |
+|---|---:|---:|---|---|
+| baseline | 0.842 ± 0.012 | 0.765 ± 0.031 | — | reference |
+| adv 0.1 | 0.882 ± 0.005 | 0.785 ± 0.021 | −5% / −3% | fail |
+| adv 0.3 | 0.819 ± 0.052 | 0.726 ± 0.051 | +3% / +5% | fail |
+| adv 1.0 | **0.564** ± 0.055 | **0.475** ± 0.047 | **35% / 41%** | partial |
+| target | ≤ 0.446 | ≤ 0.407 | ≥ 50% | — |
+
+The shuffled-label null sits at 0.048–0.053 for every tag, so the pipeline is
+behaving. **No λ clears the pre-registered threshold.** λ = 1 is the only one
+that moves the probe at all, and it gets 35–41% of the way, not the 50% required.
+By the rule fixed on 2026-11-23 this is a **partial result** and is reported as
+one.
+
+**The r criterion, by contrast, is met everywhere.** Every λ is within 0.04 of
+the baseline's 0.515 — in fact all three are *above* it (0.542–0.547). So the
+expected failure mode, a probe drop bought with an r collapse, did not happen.
+The honest statement is the reverse of what I expected on 2026-11-23: r was never
+the binding constraint; **removing the family information was.**
+
+### Three things the numbers say that the summary table does not
+
+**1. Training-time `disc_acc` is not evidence, and now I can show it.** λ = 1,
+seed 2 drove the discriminator to 0.2171 at its selected epoch — the majority
+floor to four decimals, i.e. the encoder fooled it completely. A fresh probe on
+that same checkpoint scores **0.624 logistic**, the *highest* of the three
+λ = 1 seeds (0.552, 0.516, 0.624). The seed that most thoroughly defeated its own
+discriminator retained the most family information. That is the hiding-versus-
+removing distinction the post-hoc protocol was written for, and it is the single
+cleanest justification in the project for having written that protocol in
+advance.
+
+**2. λ = 0.1 made family *more* decodable, not less.** 0.882 against the
+baseline's 0.842, with a remarkably tight sd of 0.005 across seeds against the
+baseline's 0.012 — so this is not seed noise, the three adversarial seeds agree
+with each other more closely than the baseline seeds do. I don't have a
+mechanism. A weak reversal gradient may act as a regulariser on the encoder that
+happens to make the family manifold cleaner, or the discriminator at λ = 0.1 may
+be strong enough to shape the representation but too weak for the reversal to
+undo it, so the encoder ends up *organised by* family. Either way it is a
+reportable observation and I will not invent a mechanism for it.
+
+**3. The adversarial arms beat the baseline GVP, which I do not believe is the
+adversary's doing.** Paired bootstrap against `gvp_complex`, seed-mean, 3000
+resamples:
+
+| λ | Δr all | Δr novel ligands |
+|---|---|---|
+| 0.1 | +0.031 [+0.002, +0.062] sig | +0.030 [−0.016, +0.078] n.s. |
+| 0.3 | +0.038 [+0.008, +0.067] sig | +0.053 [+0.006, +0.100] sig |
+| 1.0 | +0.020 [−0.012, +0.052] n.s. | +0.055 [+0.010, +0.102] sig |
+
+Before reading this as "the adversary helps", note the confound: **the baseline
+was trained on my laptop and the adversarial arms on a T4 under a different torch
+build.** Per 2026-10-22, retraining an identical configuration moves test r by
+σ_train ≈ 0.02, and these deltas are 1–2 σ_train. The arms were not trained under
+conditions that differ only in λ. I am reporting the deltas and the confound
+together, and claiming nothing causal from them. Fixing it means retraining the
+baseline on Colab, which is a cheap run and probably worth doing.
+
+**What this does to the headline negative.** Against `n_residues_linear` the
+adversarial arms are ties everywhere, including on novel ligands (λ = 0.1:
+−0.096 [−0.184, +0.002]; λ = 0.3: −0.073 [−0.156, +0.018]; λ = 1: −0.071
+[−0.164, +0.031]). The baseline's significant novel-stratum loss (−0.126
+[−0.222, −0.024]) is no longer significant for any adversarial arm — but the
+point estimates all still favour the residue count, and the intervals are wide
+enough that this is a resolution statement, not a rescue. **The project's main
+finding is unchanged: the interaction model does not beat counting residues.**
+
+### The grid
+
+My 2026-11-12 note said the grid needs revisiting if the results come out flat
+or if the discriminator is at the floor at λ = 0.1. Neither condition holds
+literally, but the pattern is worse than either: nothing until λ = 1, a large
+drop at λ = 1, and no r cost anywhere. The bracket stopped exactly where the
+effect starts. λ = 3 and λ = 10 are the obvious next runs, and if they continue
+the trend the threshold could be cleared. **If I run them I will label them in
+the report as added after seeing these results**, unlike the thresholds and the
+selection rule, which were fixed before. That distinction is the whole value of
+having pre-registered.
+
+**TODO.**
+
+- Decide on λ = 3 (about 1.5 h on a T4 for 3 seeds). Report as post-hoc.
+- Retrain the baseline on Colab so the adversarial-vs-baseline deltas are not
+  confounded with hardware and torch version.
+- The `mmseqs search` check is still open.
