@@ -462,6 +462,17 @@ def main() -> int:
     parser.add_argument("--adv-hidden", type=int, default=128, help="discriminator hidden width")
     parser.add_argument("--family-labels", type=pathlib.Path, default=DEFAULT_LABELS)
     parser.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
+    parser.add_argument(
+        "--run-name",
+        default=None,
+        help=(
+            "override the name every output path is keyed on (checkpoints, "
+            "metrics CSV, predictions CSV). Without it the name is derived from "
+            "--adv-lambda alone, so re-running a λ that already has results "
+            "silently replaces them. Pass a distinct name for a re-run, e.g. "
+            "--adv-lambda 0.3 --seeds 0 1 ... 14 --run-name gvp_adv0.3_s15."
+        ),
+    )
     parser.add_argument("--epochs", type=int, default=60)
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--lr", type=float, default=1e-3)
@@ -508,7 +519,11 @@ def main() -> int:
 
     # Everything the run writes is keyed on this, so an adversarial run can
     # never overwrite (or resume from) the baseline's checkpoints and tables.
-    run_name = "gvp" if args.adv_lambda == 0 else f"gvp_adv{args.adv_lambda:g}"
+    # λ alone is not a unique key once the same λ is run twice at different seed
+    # counts, so --run-name exists to separate those; see its help text.
+    run_name = args.run_name or (
+        "gvp" if args.adv_lambda == 0 else f"gvp_adv{args.adv_lambda:g}"
+    )
     if args.checkpoint_dir is None:
         args.checkpoint_dir = PROJECT_ROOT / "results" / "checkpoints" / run_name
 
