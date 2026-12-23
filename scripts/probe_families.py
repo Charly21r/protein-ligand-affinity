@@ -277,7 +277,10 @@ def main() -> int:
             "A probe drop with an r collapse is not success - see notebook.md."
         )
 
-    print(f"\nWrote {out_path.relative_to(PROJECT_ROOT)}")
+    shown = out_path.resolve()
+    if shown.is_relative_to(PROJECT_ROOT):
+        shown = shown.relative_to(PROJECT_ROOT)
+    print(f"\nWrote {shown}")
     return 0
 
 
