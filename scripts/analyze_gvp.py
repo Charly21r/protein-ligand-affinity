@@ -59,6 +59,7 @@ from lba.eval.stats import (  # noqa: E402
     paired_bootstrap_delta,
     pearson_ci,
 )
+from lba.data.lba import DEFAULT_CACHE, DEFAULT_RAW  # noqa: E402
 from lba.models.pocket_only import pocket_table  # noqa: E402
 
 PROJECT_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -148,7 +149,12 @@ def load_tables(
     return merged, baseline_models, seed_columns, model_column
 
 
-def add_n_residues_baseline(merged: pd.DataFrame, identity: int) -> str:
+def add_n_residues_baseline(
+    merged: pd.DataFrame,
+    identity: int,
+    root: pathlib.Path = DEFAULT_RAW,
+    cache_dir: pathlib.Path = DEFAULT_CACHE,
+) -> str:
     """Refit the ``n_residues`` linear baseline and attach its test predictions.
 
     This is the comparison that carries the report, and it is the one model whose
@@ -157,8 +163,8 @@ def add_n_residues_baseline(merged: pd.DataFrame, identity: int) -> str:
     reproduces should match the 0.576 in ``analysis_single_feature_baselines.csv``
     - and if it does not, something has drifted and the printed value will say so.
     """
-    train = pocket_table("train", identity=identity)
-    test = pocket_table("test", identity=identity)
+    train = pocket_table("train", root=root, identity=identity, cache_dir=cache_dir)
+    test = pocket_table("test", root=root, identity=identity, cache_dir=cache_dir)
 
     model = LinearRegression().fit(
         train[["n_residues"]].to_numpy(), train["label"].to_numpy()
@@ -179,6 +185,14 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--identity", type=int, default=30, choices=[30, 60])
     parser.add_argument("--n-boot", type=int, default=3000)
+    parser.add_argument(
+        "--root", type=pathlib.Path, default=DEFAULT_RAW,
+        help="raw LMDB root, for refitting the n_residues baseline",
+    )
+    parser.add_argument(
+        "--cache-dir", type=pathlib.Path, default=DEFAULT_CACHE,
+        help="where the pocket-feature parquet cache lives",
+    )
     parser.add_argument(
         "--run-name",
         default=BASELINE_RUN,
@@ -205,7 +219,9 @@ def main() -> int:
           f"{len(baseline_models)} baselines, {len(seed_columns)} GVP seeds")
 
     print("Refitting the n_residues baseline ...")
-    n_residues_column = add_n_residues_baseline(merged, args.identity)
+    n_residues_column = add_n_residues_baseline(
+        merged, args.identity, root=args.root, cache_dir=args.cache_dir
+    )
 
     y_true = merged["y_true"].to_numpy()
     similarity = merged["max_tanimoto_to_train"].to_numpy()
