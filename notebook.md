@@ -1439,3 +1439,290 @@ having pre-registered.
 - Retrain the baseline on Colab so the adversarial-vs-baseline deltas are not
   confounded with hardware and torch version.
 - The `mmseqs search` check is still open.
+
+
+## 2026-12-23 — The split-integrity check, finally closed: LBA-30 leaks
+
+**Ran.** `scripts/check_test_families.py`, the check that has been listed as
+open since 2026-10-29. MMseqs2 `easy-search` at `-c 0.8`, `--cov-mode 0`,
+no `--min-seq-id` (thresholding is done afterwards in pandas so the whole
+distribution is visible rather than a pass/fail). Sequences are the ones
+`make_families.py` writes: one per complex, the longest ligand-contacting
+chain. Outputs in `results/tables/check_test_vs_train_identity.csv` and
+`check_test_vs_families.csv`.
+
+Two questions were hiding behind that one TODO line, and they have different
+consequences. Both are answered below, separately.
+
+### Q1 — Split integrity: 19% of the test set has a near-identical protein in train
+
+Best identity of each of the 490 test sequences to *any* training sequence:
+
+| Best identity to train | Test complexes |
+|---|---:|
+| no hit at `-c 0.8` | 145 |
+| < 30% | 59 |
+| 30–50% | 176 |
+| 50–70% | 18 |
+| 70–90% | **0** |
+| ≥ 90% | **92** |
+
+**92 of 490 (19%) sit at ≥ 90% identity**, and the gap between 70% and 90% is
+completely empty. That shape is the finding. A continuum of remote homology
+would fill the 70–90% band; a bimodal distribution with nothing in the middle
+says these are *the same proteins* on both sides of the split, not relatives of
+training proteins.
+
+They are not short-peptide artefacts, which was the obvious thing to suspect
+given the longest-chain rule. Alignment lengths in the ≥ 90% group run 114–389
+residues (median 250) at query coverage 0.90–1.00, so these are complete
+domains aligning end to end.
+
+**Confirmed independently of MMseqs2.** Comparing the FASTA strings directly,
+with no alignment tool involved at all: **26 test sequences are byte-identical
+to a training sequence**, and 29 are exact substrings of one. Those 29
+complexes come from just **7 distinct protein sequences**. Spot-checking the
+top hits:
+
+| Test | Train | Length | Relationship |
+|---|---|---:|---|
+| `4d7b` | `4dew` | 116 | identical string (transthyretin) |
+| `2f7i` | `5ayt` | 115 | identical string (transthyretin) |
+| `3l59` | `2p4j` | 390 / 389 | 1 residue different (BACE1) |
+
+So the leakage is real and not a definitional mismatch between my sequence
+extraction and ATOM3D's. Whatever ATOM3D clustered on, `4d7b` and `4dew` are
+the same protein with different ligands, and they are on opposite sides of a
+split that claims 30% maximum identity.
+
+**What this does and does not mean.** It does *not* mean the benchmark numbers
+in this project are wrong — every model here was trained and evaluated on the
+same split, so the comparisons between them stand. What it means is that a
+fifth of the test set is, in principle, memorisable from training proteins, and
+that this project's central hypothesis has been tested on a set that only
+partly consists of unseen families. For the adversarial arms specifically the
+leaked slice is actively adverse: suppressing family identity removes exactly
+the information that is useful on complexes whose protein was in training. A
+null result for λ measured over the whole test set therefore has at least two
+explanations, and the split is one of them.
+
+This also puts the project's own data behind the papers it cites. Graber et al.
+(CleanSplit) and Li et al. (Leak Proof PDBBind) argue that standard
+protein-ligand benchmarks leak; LBA-30 is the ATOM3D split that is supposed to
+have fixed exactly this, and it has 26 byte-identical sequences across the
+train/test boundary.
+
+### Q2 — The Phase 5 blocker is confirmed: the family grouping does not reach test
+
+Against the 20 labelled family representatives rather than the whole train set:
+
+- **69 of 490** test complexes hit a labelled family at all.
+- **0** above 50% identity. The single best is 0.341 (`4i5c` → `1xkk`, EGFR
+  kinase), and the 19 hits above 30% are all the same kinase cluster.
+
+So the per-family error breakdown Phase 5 asks for **cannot use this
+grouping on the test set**, which is what made this check blocking. The honest
+reframe: with respect to the discriminator's label space, essentially *every*
+test complex is out-of-family. The probe measures suppression of a partition
+that the test set never directly rewards, which is a limitation to state
+plainly in the report rather than a bug to fix.
+
+Note that Q1 and Q2 are not in tension. A test protein can be identical to a
+*training* protein while belonging to none of the 20 labelled families, because
+the labelled subset is only 1552 of 3507 training complexes — the families are
+the large clusters, and the leaked proteins are mostly not in them.
+
+### What this changes
+
+The obvious next experiment costs **no new training**. Per-complex predictions
+for every run already exist in `results/tables/*_predictions_id30.csv`, and
+`check_test_vs_train_identity.csv` gives a per-complex identity. Stratifying
+the existing test r by identity-to-train splits the question in two:
+
+- On the **clean** slice (no hit, or < 30%), does the adversary help?
+- On the **leaked** slice (≥ 90%), does it hurt, as the mechanism predicts?
+
+If the answer is yes and yes, that is a sharper result than anything the sweep
+has produced so far, and it would mean the whole-test-set null was an artefact
+of pooling two populations that the method is supposed to affect in opposite
+directions. If the answer is no and no, then λ genuinely does nothing here and
+the leakage is a caveat rather than an explanation. Both are reportable, and
+the prediction is being written down *before* the stratified numbers are
+computed, in the same spirit as the selection rule of 2026-11-09 and the probe
+threshold of 2026-11-24.
+
+Two cautions for that analysis. The clean slice is ~204 complexes against 490,
+so the confidence intervals widen and a paired bootstrap is mandatory rather
+than optional. And `stratify_by_similarity` in `src/lba/eval/probes.py` already
+cuts the test set by maximum ligand Tanimoto to train — that is a *different*
+axis (ligand, not protein), and whether the two cuts are correlated needs
+checking before either is interpreted as protein leakage.
+
+**TODO.**
+
+- Stratify every existing run's test r by identity-to-train. No GPU needed.
+- Check the correlation between the protein-identity cut and the existing
+  ligand-Tanimoto cut. If they coincide, the stratified results already in
+  `analysis_*_stratified.csv` may have been measuring this all along.
+- Decide whether the headline evaluation for the report becomes the clean
+  slice rather than the full test set, and say so before seeing the numbers.
+- Phase 5's per-family breakdown needs a grouping defined on the test set
+  itself — cluster test proteins among themselves, or use a coarser label
+  (EC class, Pfam) that both splits share.
+
+
+## 2026-12-24 — Campaign landed; thresholds fixed before the comparisons
+
+**Files in.** `adv_campaign_s15_e120_p30` off Drive into `results/tables/`
+(predictions + metrics for `gvp_colab`, `gvp_adv0.3_s15`, `gvp_adv1_s15`, plus
+`campaign_summary.csv`, `family_probe_campaign_id30.csv`,
+`disc_acc_vs_probe.csv`), figures into `results/figures/`, logs and the 415 MB of
+checkpoints into the gitignored `results/logs/` and `results/checkpoints/`.
+
+**Integrity checks, all passed.** 490 rows and 15 seed columns per run, no NaNs,
+`y_true` byte-identical across all three runs *and* identical to the committed
+3-seed table on all 490 shared `pdb_id`s. So the tables are aligned and the new
+runs are scored on the same labels as the old ones.
+
+**Two caveats recorded before analysis, not after.**
+
+- `gvp_colab` selects at the eligibility-window start (epoch 36) for 2 of 15
+  seeds. The window is doing real work for those seeds rather than being slack.
+- `gvp_adv1_s15` hit the 120-epoch ceiling for 3 of 15 seeds, two of which select
+  at epochs 114 and 119 — still improving when the budget ran out. **The λ = 1
+  arm is budget-limited in a way the baseline and λ = 0.3 are not**, so any λ = 1
+  deficit is partly confounded with training length. λ = 0.3 selects at 38–67
+  with no ceiling hits and is the clean arm.
+
+**Baseline sanity, and what the confound was worth.** The matched Colab baseline
+is test r = **0.540 ± 0.033** (15 seeds) against the laptop baseline's 0.515.
+The hardware/torch confound was therefore worth roughly **+0.025 r** — larger
+than several of the effects the 3-seed sweep was trying to resolve, which
+retrospectively justifies the whole campaign.
+
+**Thresholds, fixed now, before any arm-vs-baseline number is computed.**
+
+| Criterion | Reference | Pass requires |
+|---|---|---|
+| Family probe (logistic) | baseline 0.830, null 0.054 | **≤ 0.442** (halfway) |
+| Affinity | matched baseline 0.540, 2σ ≈ 0.04 | **r ≥ 0.50** |
+| Clean-slice effect | baseline clean-slice r | CI on the delta excluding 0 |
+
+**Predicted direction, written before looking.** On 2026-12-23 the prediction was
+"helps on clean, hurts on leaked" and it was wrong on both halves at 3 seeds. The
+amended prediction for the matched campaign is weaker and is stated as such: **no
+significant clean-slice benefit at either λ, and the homolog-band effects seen at
+3 seeds shrink toward zero once the hardware confound is removed.** If the
+homolog effects survive at 15 seeds with a matched baseline, that is a real
+finding and not an artefact, and the prediction was wrong again.
+
+
+## 2026-12-24 (cont.) — The campaign's results: thresholds missed, and a better finding than the one expected
+
+All four analyses run locally off the Drive export. Tables:
+`analysis_gvp_colab_*`, `analysis_gvp_adv{0.3,1}_s15_*`,
+`identity_strata_{r,paired}_id30_campaign.csv`, `family_probe_campaign_id30.csv`,
+`disc_acc_vs_probe.csv`.
+
+### The headline: the pre-registered bar is not cleared
+
+| Criterion (fixed above, before looking) | Required | λ 0.3 | λ 1.0 |
+|---|---|---|---|
+| Probe, logistic | ≤ 0.442 | 0.802 **fail** | 0.539 **fail** |
+| Affinity test r | ≥ 0.50 | 0.550 pass | 0.535 pass |
+| Clean-slice delta | CI excludes 0 | +0.016 [−0.008, +0.039] **no** | +0.020 [−0.011, +0.052] **no** |
+
+λ = 0.3 closes **3%** of the baseline-to-null gap; λ = 1 closes **37%**. The
+2026-11-24 threshold was 50%. So the verdict is unchanged from the 3-seed sweep
+— *partial suppression at λ = 1, nothing at λ = 0.3* — but now at n = 15 against
+a matched baseline, which is the difference between an impression and a result.
+
+**r was again never the binding constraint.** Both arms sit inside the window
+(0.535 and 0.550 against the baseline's 0.540). The feared failure mode — probe
+drop bought with an r collapse — did not occur at either λ.
+
+### The campaign's first job: the confound was worth +0.025 r
+
+Matched baseline **0.540 ± 0.033** against the laptop baseline's 0.515. That gap
+is larger than most of the effects the 3-seed sweep was trying to resolve, which
+settles retrospectively whether the 22 h was justified.
+
+And it mattered. The two significant homolog-band deltas found on 2026-12-23
+**reversed sign** once the baseline was matched:
+
+| slice | λ 0.3 (3-seed → matched) | λ 1.0 (3-seed → matched) |
+|---|---|---|
+| clean | −0.008 → +0.016 | +0.034 → +0.020 |
+| homolog | **+0.078** * → −0.018 | **+0.056** * → −0.022 |
+| leaked | +0.079 → +0.015 | −0.025 → **−0.069** * |
+
+The amended prediction written above ("homolog effects shrink toward zero, no
+clean-slice significance") **held on both counts**. The 2026-12-23 starred
+results were artefacts of the hardware confound, and the pre-registration
+discipline is what caught them.
+
+### The one new significant effect: λ = 1 hurts where memorisation pays
+
+**λ = 1 on the leaked slice: −0.069 [−0.133, −0.008]**, and on the whole test
+set −0.023 [−0.043, −0.003]. λ = 0.3 shows nothing anywhere (−0.005 whole-set).
+
+This is the second half of the 2026-12-23 prediction, confirmed once the
+baseline was fair, and it is mechanistically coherent: the leaked slice is
+exactly where remembering the protein pays off, so suppressing family identity
+costs precisely there. It is also a small but real argument *for* the method
+working as designed — the damage lands where the shortcut lives.
+
+### The finding worth building the paper on: λ = 1 suppression is not reproducible
+
+| λ 1.0, across 15 seeds | min | max | sd |
+|---|---:|---:|---:|
+| `disc_acc` at selection | 0.224 | 0.339 | — |
+| frozen probe (logistic) | **0.308** | **0.763** | **0.134** |
+
+One seed nearly erases family identity; another retains it almost entirely. The
+baseline's own spread is 0.040 for comparison, so this is not seed noise in the
+probe — it is the *intervention* being inconsistent.
+
+And the standard diagnostic cannot see it. Correlation between per-seed
+`disc_acc` and per-seed probe:
+
+| arm | Pearson r | 95% CI |
+|---|---:|---|
+| λ 0.3 | −0.325 | [−0.718, +0.224] |
+| λ 1.0 | −0.163 | [−0.623, +0.381] |
+
+Both intervals contain zero, and the arms must not be pooled (pooling gives
++0.209, a sign flip driven by the between-arm difference in level — Simpson's
+paradox in miniature).
+
+**This is the strongest version of finding 7 the project has had.** It is no
+longer "the proxy is compressed in scale"; it is **"the proxy is blind to a
+0.45-wide range of actual outcomes."** Anyone reporting discriminator accuracy as
+evidence of learned invariance — a large fraction of the literature descended
+from Ganin — is reporting a number that here fails to distinguish near-complete
+suppression from none at all.
+
+### Caveats: one recorded, one retired
+
+- **Retired.** The λ = 1 ceiling worry (3 of 15 seeds ran the full 120 epochs,
+  selecting at 105/114/119) does **not** bias the arm: ceiling seeds average test
+  r 0.535 against 0.534 for the rest. The budget limit cost nothing measurable.
+- **Standing.** `gvp_colab` selects at the window start (epoch 36) for 2 of 15
+  seeds, so the eligibility window binds for those seeds rather than being slack.
+
+### Unchanged
+
+`pocket_composition_size` and `n_residues_linear` still tie or beat every arm on
+the novel-ligand stratum. **Finding 1 is untouched.** And the matched baseline's
+leakage gradient is *steeper* than the laptop baseline's: **0.457 clean / 0.677
+homolog / 0.687 leaked**, a spread of 0.23 against 0.18. The better the model,
+the larger the share of its score that comes from proteins it has seen.
+
+**TODO.**
+
+- λ = 3 and λ = 10 now have a clear motivation that the 3-seed sweep lacked: λ =
+  1 is where suppression becomes *unstable*, so the question is whether higher λ
+  makes it reliable or just destroys r. Budget: the ceiling must rise above 120.
+- Phase 3 negatives.
+- Decide the headline evaluation (clean slice vs full test set) before any new
+  run lands.
