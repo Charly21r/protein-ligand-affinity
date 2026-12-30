@@ -1,0 +1,7 @@
+{
+  "n": 99,
+  "seed": 0,
+  "strategy": "stratified by 10 affinity deciles",
+  "matched_against": "data/splits/leaky_train_vs_test_id30.csv",
+  "identity": 30
+}

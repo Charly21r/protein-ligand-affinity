@@ -11,6 +11,12 @@ data/processed/
 data/splits/*
 # Family labels need MMseqs2 to rebuild, so they are tracked; Colab reads them from the clone.
 !data/splits/train_families.csv
+# Leakage-ablation drop sets: the real one needs MMseqs2 to rebuild, and the
+# random control is only a control if it can be regenerated exactly. Both are
+# small, both are read by Colab from the clone, so both are tracked.
+!data/splits/leaky_train_vs_*_id30.csv
+!data/splits/random_drop_n*_seed*.csv
+!data/splits/random_drop_n*_seed*.json
 *.lmdb
 *.mdb
 *.tar.gz
