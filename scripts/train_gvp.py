@@ -506,6 +506,18 @@ def main() -> int:
     parser.add_argument("--resume", action="store_true", help="continue from last.pt")
     parser.add_argument("--rebuild-graphs", action="store_true")
     parser.add_argument(
+        "--drop-train",
+        type=pathlib.Path,
+        default=None,
+        help=(
+            "CSV of training complexes to hold out, one id per row in a "
+            "'train_id' (or 'pdb_id') column. Used for the leakage-ablation "
+            "arms: the leak sources from make_leaky_train_list.py, or a "
+            "size-matched random set from make_random_drop_list.py as control. "
+            "val and test are never touched."
+        ),
+    )
+    parser.add_argument(
         "--overfit",
         type=int,
         default=0,
@@ -569,6 +581,102 @@ def main() -> int:
             f"  {split:<6} {len(graphs[split]):>5} graphs  "
             f"median {int(np.median(nodes))} nodes / {int(np.median(edges))} edges  "
             f"max {max(nodes)} nodes"
+        )
+
+    # ---- leakage ablation: hold out named training complexes ---------------
+    # Filtering the built list rather than the build keeps the graph cache valid,
+    # so every arm trains on bit-identical graphs and the only difference between
+    # them is which complexes are present.
+    if args.drop_train is not None:
+        drop_path = args.drop_train
+        if not drop_path.is_absolute():
+            drop_path = PROJECT_ROOT / drop_path
+        if not drop_path.exists():
+            print(f"error: --drop-train file not found: {drop_path}", file=sys.stderr)
+            return 1
+        drop_frame = pd.read_csv(drop_path)
+        id_column = next(
+            (c for c in ("train_id", "pdb_id", "id") if c in drop_frame.columns), None
+        )
+        if id_column is None:
+            print(
+                f"error: {drop_path} has no 'train_id'/'pdb_id'/'id' column "
+                f"(found {list(drop_frame.columns)})",
+                file=sys.stderr,
+            )
+            return 1
+        drop_ids = set(drop_frame[id_column].astype(str))
+
+        before = len(graphs["train"])
+        present = {str(g.pdb_id) for g in graphs["train"]}
+        graphs["train"] = [g for g in graphs["train"] if str(g.pdb_id) not in drop_ids]
+        removed = before - len(graphs["train"])
+
+        # A silent id-format mismatch would produce a no-op run that looks like
+        # a result, which is the one failure mode this experiment cannot survive.
+        # So the discrepancy is reported and anything but a clean match is fatal.
+        absent = sorted(drop_ids - present)
+        print(f"\n--drop-train {drop_path.name}")
+        print(f"  ids requested : {len(drop_ids)}")
+        print(f"  graphs removed: {removed}  ({before} -> {len(graphs['train'])})")
+        if absent:
+            print(f"  ids not in the train split: {len(absent)}")
+            print(f"    {', '.join(absent[:10])}{' ...' if len(absent) > 10 else ''}")
+            print(
+                "    Some of these may be complexes build_split_graphs skipped "
+                "(no ligand/pocket atoms); the rest mean the ids do not match "
+                "pdb_id and the drop is wrong."
+            )
+            if len(absent) > 0.02 * len(drop_ids):
+                print(
+                    "error: more than 2% of requested ids are absent from the "
+                    "train split; refusing to train on a drop set this is not "
+                    "matching. Check the id format in the CSV against pdb_id.",
+                    file=sys.stderr,
+                )
+                return 1
+
+        # Dropping training complexes also drops family labels, so an
+        # adversarial arm differs from its baseline in two ways rather than one.
+        # The size of that second difference is printed so it can be stated as a
+        # caveat (or the arm reconsidered) instead of discovered later.
+        if labels is not None:
+            dropped_labelled = [
+                i for i in drop_ids if labels.get(i, MASK) != MASK
+            ]
+            # Counted as populated classes on both sides. n_families() is
+            # max(label)+1, which fixes the discriminator's output width and so
+            # does NOT shrink when a family is emptied -- it leaves a dead class
+            # the adversary can never be right about.
+            families_before = len({v for v in labels.values() if v != MASK})
+            families_after = len(
+                {v for k, v in labels.items() if v != MASK and k not in drop_ids}
+            )
+            print(
+                f"  family-labelled among the dropped: {len(dropped_labelled)}"
+                f"  (families {families_before} -> {families_after})"
+            )
+            if families_after < families_before:
+                print(
+                    "    WARNING: the drop empties at least one family. The "
+                    "discriminator's label space changes, so this arm is not a "
+                    "clean one-variable comparison against its baseline."
+                )
+
+        # Provenance: the arm is unidentifiable from its checkpoints otherwise.
+        args.checkpoint_dir.mkdir(parents=True, exist_ok=True)
+        (args.checkpoint_dir / "drop_train.json").write_text(
+            json.dumps(
+                {
+                    "source": str(drop_path),
+                    "requested": len(drop_ids),
+                    "removed": removed,
+                    "absent": absent,
+                    "train_size": len(graphs["train"]),
+                    "ids": sorted(drop_ids),
+                },
+                indent=2,
+            )
         )
 
     if args.overfit:
